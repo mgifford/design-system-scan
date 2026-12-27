@@ -32,11 +32,13 @@ on:
     - cron: "17 13 * * 1"
     - cron: "17 13 * * 2-5"
 
+# Issue text is untrusted: anyone can open an issue. Pass it to scripts through
+# `env:` and never write `${{ }}` inside a `run:` block, where it would be
+# executed as code. test/workflow-security.test.js enforces this.
+#
+# Write access is granted only to the jobs that need it, not to the scan job.
 permissions:
   contents: read
-  issues: write
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
@@ -48,6 +50,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -63,6 +67,9 @@ jobs:
     if: >
       github.event_name != 'issues' ||
       startsWith(github.event.issue.title, 'SCAN:')
+    permissions:
+      contents: read
+      issues: read
     outputs:
       accepted_urls: ${{ steps.inputs.outputs.url_count }}
       scanned_urls: ${{ steps.scan_stats.outputs.scanned_urls }}
@@ -76,6 +83,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -97,6 +106,7 @@ jobs:
           INPUT_SYSTEM: ${{ github.event.inputs.system }}
           INPUT_CRAWL: ${{ github.event.inputs.crawl }}
           INPUT_MAX_PAGES: ${{ github.event.inputs.max_pages }}
+          EVENT_ISSUE_NUMBER: ${{ github.event.issue.number }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
@@ -119,6 +129,17 @@ jobs:
                   esac
                 done \
               | awk '!seen[$0]++'
+          }
+
+          # Reduce options read from an issue to the only values they can hold:
+          # crawl is true or false, max_pages is a whole number (or empty).
+          normalize_issue_options() {
+            SYSTEM=$(printf '%s' "$SYSTEM" | tr -d '[:space:]')
+            CRAWL=$(printf '%s' "$CRAWL" | tr -d '[:space:]')
+            if [ -n "$CRAWL" ] && [ "$CRAWL" != "true" ]; then
+              CRAWL="false"
+            fi
+            MAX_PAGES=$(printf '%s' "$MAX_PAGES" | sed -n 's/^\([0-9]\{1,6\}\).*/\1/p')
           }
 
           if [ "$EVENT_NAME" = "schedule" ] && [ "$EVENT_SCHEDULE" = "17 13 * * 1" ]; then
@@ -144,6 +165,7 @@ jobs:
             SYSTEM=$(printf '%s\n' "$ISSUE_BODY" | sed -n 's/^system:[[:space:]]*//p' | head -n 1)
             CRAWL=$(printf '%s\n' "$ISSUE_BODY" | sed -n 's/^crawl:[[:space:]]*//p' | head -n 1)
             MAX_PAGES=$(printf '%s\n' "$ISSUE_BODY" | awk 'BEGIN{IGNORECASE=1} /^(max_pages|pages|number):[[:space:]]*/ { sub(/^[^:]+:[[:space:]]*/, "", $0); print; exit }')
+            normalize_issue_options
 
             if [ -z "$URL" ]; then
               echo "No URL found in issue title/body. Use a SCAN: issue with a URL or bare domain in the title or body." >&2
@@ -170,8 +192,8 @@ jobs:
             echo "system=$SYSTEM" >> "$GITHUB_OUTPUT"
             echo "crawl=$CRAWL" >> "$GITHUB_OUTPUT"
             echo "max_pages=$MAX_PAGES" >> "$GITHUB_OUTPUT"
-            echo "trigger=issue-${{ github.event.issue.number }}" >> "$GITHUB_OUTPUT"
-            echo "issue_number=${{ github.event.issue.number }}" >> "$GITHUB_OUTPUT"
+            echo "trigger=issue-$EVENT_ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
+            echo "issue_number=$EVENT_ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
             echo "url_count=$URL_COUNT" >> "$GITHUB_OUTPUT"
           elif [ -n "$INPUT_ISSUE_NUMBER" ]; then
             ISSUE_JSON=$(curl -fsSL \
@@ -186,6 +208,7 @@ jobs:
             SYSTEM=$(printf '%s\n' "$ISSUE_BODY" | sed -n 's/^system:[[:space:]]*//p' | head -n 1)
             CRAWL=$(printf '%s\n' "$ISSUE_BODY" | sed -n 's/^crawl:[[:space:]]*//p' | head -n 1)
             MAX_PAGES=$(printf '%s\n' "$ISSUE_BODY" | awk 'BEGIN{IGNORECASE=1} /^(max_pages|pages|number):[[:space:]]*/ { sub(/^[^:]+:[[:space:]]*/, "", $0); print; exit }')
+            normalize_issue_options
 
             if [ -z "$URL" ]; then
               echo "No URL found in issue title/body for issue #$INPUT_ISSUE_NUMBER." >&2
@@ -234,36 +257,44 @@ jobs:
           SCAN_MAX_PAGES: ${{ steps.inputs.outputs.max_pages }}
         run: |
           set -eu
-          CRAWL_ARGS=""
+          CRAWL_ARGS=()
           if [ "$SCAN_CRAWL" = "true" ]; then
-            CRAWL_ARGS="--crawl --max-pages $SCAN_MAX_PAGES"
+            CRAWL_ARGS=(--crawl --max-pages "$SCAN_MAX_PAGES")
           fi
 
           if [ -n "$ISSUE_NUMBER" ] && [ -s artifacts/scan-urls.txt ]; then
             node src/cli.js \
               --system "$SCAN_SYSTEM" \
-              $CRAWL_ARGS \
+              "${CRAWL_ARGS[@]}" \
               --save artifacts/scan.json \
               --file artifacts/scan-urls.txt | tee artifacts/report.txt
           else
             node src/cli.js \
               --system "$SCAN_SYSTEM" \
-              $CRAWL_ARGS \
+              "${CRAWL_ARGS[@]}" \
               --save artifacts/scan.json \
               "$SCAN_URL" | tee artifacts/report.txt
           fi
 
       - name: Save trigger metadata
+        env:
+          TRIGGER: ${{ steps.inputs.outputs.trigger }}
+          SCAN_URL: ${{ steps.inputs.outputs.url }}
+          SCAN_SYSTEM: ${{ steps.inputs.outputs.system }}
+          SCAN_CRAWL: ${{ steps.inputs.outputs.crawl }}
+          SCAN_MAX_PAGES: ${{ steps.inputs.outputs.max_pages }}
+          ISSUE_NUMBER: ${{ steps.inputs.outputs.issue_number }}
+          URL_COUNT: ${{ steps.inputs.outputs.url_count }}
         run: |
           {
-            echo "trigger=${{ steps.inputs.outputs.trigger }}"
-            echo "url=${{ steps.inputs.outputs.url }}"
-            echo "system=${{ steps.inputs.outputs.system }}"
-            echo "crawl=${{ steps.inputs.outputs.crawl }}"
-            echo "max_pages=${{ steps.inputs.outputs.max_pages }}"
-            echo "issue_number=${{ steps.inputs.outputs.issue_number }}"
-            echo "url_count=${{ steps.inputs.outputs.url_count }}"
-            echo "run_url=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "trigger=$TRIGGER"
+            echo "url=$SCAN_URL"
+            echo "system=$SCAN_SYSTEM"
+            echo "crawl=$SCAN_CRAWL"
+            echo "max_pages=$SCAN_MAX_PAGES"
+            echo "issue_number=$ISSUE_NUMBER"
+            echo "url_count=$URL_COUNT"
+            echo "run_url=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           } > artifacts/metadata.txt
 
       - name: Extract scan stats
@@ -425,8 +456,10 @@ jobs:
           EOF
 
       - name: Publish step summary
+        env:
+          TRIGGER: ${{ steps.inputs.outputs.trigger }}
         run: |
-          echo "Trigger: ${{ steps.inputs.outputs.trigger }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Trigger: $TRIGGER" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "History fetch:" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
@@ -454,6 +487,9 @@ jobs:
   deploy-pages:
     runs-on: ubuntu-latest
     needs: scan
+    permissions:
+      pages: write
+      id-token: write
     outputs:
       page_url: ${{ steps.deployment.outputs.page_url }}
     environment:
@@ -472,6 +508,8 @@ jobs:
     if: >
       (github.event_name == 'issues' && startsWith(github.event.issue.title, 'SCAN:')) ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.issue_number != '')
+    permissions:
+      issues: write
     steps:
       - name: Comment on issue with report links
         uses: actions/github-script@v8
