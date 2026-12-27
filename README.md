@@ -131,6 +131,8 @@ Disclosure of AI use is important to this project.
 
 - OpenAI Codex / GPT-5-family coding agent
   - Used during project development to help design and implement code, workflows, tests, report UI changes, documentation, and structured design-system data maintained in this repository.
+- Anthropic Claude (Claude Code)
+  - Used to help harden the GitHub Actions scan workflow and write its regression tests.
 
 ### AI use in the application at runtime
 
